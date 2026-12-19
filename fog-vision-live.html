@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<title>Kohra Vision – live camera</title>
+<meta name="claude:search" content="A live camera app for phones that clears fog in real time. It opens the rear camera, applies a dehaze, contrast and low-light boost on the GPU, and shows the result full screen with presets for light fog, dense fog, night and lane assist. Similar to a dashcam fog vision filter. Everything runs in the browser.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<style>
+:root{--ink:#f2f6fa;--mut:#9fb0c2;--acc:#4da3ff;--panel:rgba(10,16,24,.82);box-sizing:border-box}
+html,body{height:100%;margin:0;background:#000;color:var(--ink);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+*,*::before,*::after{box-sizing:inherit}
+canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+.top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top,0px) + 10px) 14px 10px;display:flex;justify-content:space-between;align-items:center;background:linear-gradient(#000a,#0000);pointer-events:none}
+.top b{font-size:1.1rem}
+.fps{font-variant-numeric:tabular-nums;color:var(--mut);font-size:.9rem}
+.bar{position:fixed;left:0;right:0;bottom:0;padding:10px 10px calc(env(safe-area-inset-bottom,0px) + 10px);background:linear-gradient(#0000,#000c 40%)}
+.modes{display:flex;gap:8px;overflow-x:auto;padding:4px 2px 8px;scrollbar-width:none}
+.modes::-webkit-scrollbar{display:none}
+button{font:inherit;font-weight:700;border:0;border-radius:999px;padding:12px 18px;background:rgba(255,255,255,.14);color:var(--ink);white-space:nowrap;cursor:pointer;flex:0 0 auto}
+button[aria-pressed="true"]{background:var(--acc);color:#04111f}
+button:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.tune{display:none;background:var(--panel);border-radius:16px;padding:6px 14px 12px;margin-bottom:8px}
+.tune.open{display:block}
+.ctl{padding-top:8px}
+.ctl div{display:flex;justify-content:space-between;font-size:.95rem}
+.ctl output{color:var(--mut)}
+input[type=range]{width:100%;height:30px;accent-color:var(--acc)}
+.start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:16px;padding:24px;background:#05090e;z-index:5}
+.start h1{font-size:clamp(2.4rem,9vw,4rem);margin:0;line-height:1}
+.start p{margin:0;color:var(--mut);font-size:1.1rem;max-width:34ch}
+.start .big{background:var(--acc);color:#04111f;font-size:1.2rem;padding:16px 22px;border-radius:16px}
+.start .alt{border-radius:16px;padding:16px 22px;background:rgba(255,255,255,.12);text-align:center;display:block;font-weight:700}
+.warn{border-left:4px solid #ffb02e;padding:8px 12px;color:#ffd58a;font-size:.98rem;max-width:40ch}
+.err{color:#ff9a9a;min-height:1.4em}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="cv" aria-label="Camera ka saaf view"></canvas>
+
+<div class="top"><b>Kohra Vision</b><span class="fps" id="fps">-- fps</span></div>
+
+<div class="bar hide" id="bar">
+  <div class="tune" id="tune"></div>
+  <div class="modes" id="modes"></div>
+  <div class="modes">
+    <button type="button" id="tuneBtn" aria-pressed="false">Adjust</button>
+    <button type="button" id="cmpBtn" aria-pressed="false">Compare</button>
+    <button type="button" id="flipBtn">Camera badlo</button>
+    <button type="button" id="fsBtn">Fullscreen</button>
+    <button type="button" id="stopBtn">Band karo</button>
+  </div>
+</div>
+
+<div class="start" id="start">
+  <h1>Kohra Vision</h1>
+  <p>Phone ke rear camera se live kohra saaf karke dekho. Sab kuch aapke phone par chalta hai, kuch upload nahi hota.</p>
+  <p class="warn">Safety: phone dashboard par laga ho ya passenger dekhe. Driver screen na dekhe. Yeh fog light, dheemi speed aur safe doori ka replacement nahi hai.</p>
+  <button class="big" type="button" id="go">Camera shuru karo</button>
+  <label class="alt">Photo se test karo<input type="file" id="pic" accept="image/*"></label>
+  <div class="err" id="err" role="status"></div>
+</div>
+
+<script>
+(function(){
+  var cv=document.getElementById("cv");
+  var gl=cv.getContext("webgl",{antialias:false,preserveDrawingBuffer:false});
+  var errEl=document.getElementById("err");
+  if(!gl){errEl.textContent="Is browser mein WebGL nahi chal raha. Chrome try karo.";return}
+
+  var vs="attribute vec2 p;varying vec2 uv;void main(){uv=vec2(p.x*.5+.5,.5-p.y*.5);gl_Position=vec4(p,0.,1.);}";
+  var fs=[
+    "precision mediump float;varying vec2 uv;uniform sampler2D tex;uniform vec2 px;",
+    "uniform float dehaze,bright,contrast,sat,gamma,detail,gray,split;",
+    "vec3 S(vec2 o){return texture2D(tex,uv+o*px).rgb;}",
+    "void main(){",
+    " vec3 c=S(vec2(0.));",
+    " if(uv.x<split){gl_FragColor=vec4(c,1.);return;}",
+    " vec3 b=c;float dc=min(c.r,min(c.g,c.b));vec3 sum=c;",
+    " for(int i=0;i<8;i++){float a=float(i)*0.785398;vec2 o=vec2(cos(a),sin(a))*9.;vec3 s=S(o);sum+=s;dc=min(dc,min(s.r,min(s.g,s.b)));}",
+    " vec3 blur=sum/9.;",
+    " float A=0.92;float t=1.-dehaze*dc/A;t=max(t,.28);",
+    " c=(c-A*(1.-t))/t;",
+    " c+=detail*(b-blur);",
+    " c+=bright;",
+    " c=(c-.5)*contrast+.5;",
+    " c=pow(max(c,0.),vec3(gamma));",
+    " float g=dot(c,vec3(.299,.587,.114));",
+    " c=mix(vec3(g),c,sat);",
+    " c=mix(c,vec3(g),gray);",
+    " gl_FragColor=vec4(clamp(c,0.,1.),1.);}"
+  ].join("");
+  function sh(t,s){var o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);return o}
+  var pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS)){errEl.textContent="Graphics shuru nahi hue.";return}
+  gl.useProgram(pr);
+  var buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+  var loc=gl.getAttribLocation(pr,"p");gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  var tex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,tex);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  var U={};["tex","px","dehaze","bright","contrast","sat","gamma","detail","gray","split"].forEach(function(n){U[n]=gl.getUniformLocation(pr,n)});
+
+  /* settings */
+  var defs=[
+    {k:"dehaze",n:"Kohra hatao",min:0,max:1,step:.01},
+    {k:"bright",n:"Roshni",min:-.2,max:.3,step:.01},
+    {k:"contrast",n:"Contrast",min:.8,max:2,step:.01},
+    {k:"gamma",n:"Andhera ubharo (kam = zyada)",min:.5,max:1.2,step:.01},
+    {k:"sat",n:"Rang",min:0,max:2,step:.01},
+    {k:"detail",n:"Sharpness",min:0,max:3,step:.05}
+  ];
+  var modes=[
+    {n:"Halka kohra",v:{dehaze:.45,bright:.02,contrast:1.15,gamma:.95,sat:1.1,detail:.8,gray:0}},
+    {n:"Ghana kohra",v:{dehaze:.85,bright:.05,contrast:1.4,gamma:.9,sat:1.2,detail:1.5,gray:0}},
+    {n:"Lane assist",v:{dehaze:.8,bright:.03,contrast:1.7,gamma:.85,sat:.5,detail:2.2,gray:.45}},
+    {n:"Raat boost",v:{dehaze:.5,bright:.12,contrast:1.2,gamma:.65,sat:1.1,detail:1,gray:0}},
+    {n:"Off",v:{dehaze:0,bright:0,contrast:1,gamma:1,sat:1,detail:0,gray:0}}
+  ];
+  var cur={},modeIdx=0,compare=false,facing="environment",stream=null,src=null,running=false;
+  var tune=document.getElementById("tune"),modesEl=document.getElementById("modes");
+
+  defs.forEach(function(d){
+    var w=document.createElement("div");w.className="ctl";
+    w.innerHTML='<div><span>'+d.n+'</span><output id="o_'+d.k+'"></output></div><input type="range" id="r_'+d.k+'" min="'+d.min+'" max="'+d.max+'" step="'+d.step+'" aria-label="'+d.n+'">';
+    tune.appendChild(w);
+    w.querySelector("input").addEventListener("input",function(e){cur[d.k]=+e.target.value;document.getElementById("o_"+d.k).textContent=(+e.target.value).toFixed(2)});
+  });
+  modes.forEach(function(m,i){
+    var b=document.createElement("button");b.type="button";b.textContent=m.n;b.setAttribute("aria-pressed",i===modeIdx);
+    b.addEventListener("click",function(){setMode(i)});modesEl.appendChild(b);
+  });
+  function setMode(i){
+    modeIdx=i;cur=JSON.parse(JSON.stringify(modes[i].v));
+    defs.forEach(function(d){document.getElementById("r_"+d.k).value=cur[d.k];document.getElementById("o_"+d.k).textContent=(+cur[d.k]).toFixed(2)});
+    Array.prototype.forEach.call(modesEl.children,function(b,k){b.setAttribute("aria-pressed",k===i)});
+  }
+  setMode(1);
+
+  function toggle(id,fn){var b=document.getElementById(id);b.addEventListener("click",function(){var on=b.getAttribute("aria-pressed")!=="true";b.setAttribute("aria-pressed",on);fn(on)})}
+  toggle("tuneBtn",function(on){tune.classList.toggle("open",on)});
+  toggle("cmpBtn",function(on){compare=on});
+
+  /* source */
+  var vid=document.createElement("video");vid.setAttribute("playsinline","");vid.muted=true;vid.autoplay=true;
+  function size(w,h){
+    var s=Math.min(1,1280/Math.max(w,h));
+    cv.width=Math.round(w*s);cv.height=Math.round(h*s);gl.viewport(0,0,cv.width,cv.height);
+  }
+  function enter(){
+    document.getElementById("start").classList.add("hide");
+    document.getElementById("bar").classList.remove("hide");
+    if(!running){running=true;requestAnimationFrame(loop)}
+  }
+  function startCam(){
+    errEl.textContent="";
+    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){errEl.textContent="Is browser mein camera access nahi hai. Chrome ya Safari mein kholo.";return}
+    if(stream){stream.getTracks().forEach(function(t){t.stop()})}
+    navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}},audio:false}).then(function(s){
+      stream=s;vid.srcObject=s;return vid.play();
+    }).then(function(){
+      src=vid;
+      var go=function(){size(vid.videoWidth,vid.videoHeight);enter()};
+      if(vid.videoWidth)go();else vid.onloadedmetadata=go;
+    }).catch(function(e){
+      errEl.textContent="Camera nahi khul paya. Browser mein camera permission Allow karo. Agar yeh page kisi preview ke andar khula hai, to ise seedha apne browser mein kholo ya Photo se test karo.";
+    });
+  }
+  document.getElementById("go").addEventListener("click",startCam);
+  document.getElementById("flipBtn").addEventListener("click",function(){facing=facing==="environment"?"user":"environment";startCam()});
+  document.getElementById("stopBtn").addEventListener("click",function(){
+    if(stream){stream.getTracks().forEach(function(t){t.stop()});stream=null}
+    src=null;document.getElementById("bar").classList.add("hide");document.getElementById("start").classList.remove("hide");
+  });
+  document.getElementById("fsBtn").addEventListener("click",function(){
+    var el=document.documentElement;
+    if(document.fullscreenElement){document.exitFullscreen()}else if(el.requestFullscreen){el.requestFullscreen().catch(function(){})}
+  });
+  document.getElementById("pic").addEventListener("change",function(e){
+    var f=e.target.files[0];if(!f)return;
+    var im=new Image();im.onload=function(){src=im;size(im.naturalWidth,im.naturalHeight);enter()};im.src=URL.createObjectURL(f);
+  });
+
+  /* loop */
+  var last=performance.now(),frames=0,fpsEl=document.getElementById("fps");
+  function loop(now){
+    requestAnimationFrame(loop);
+    if(src){
+      try{
+        gl.bindTexture(gl.TEXTURE_2D,tex);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,src);
+        gl.uniform1i(U.tex,0);gl.uniform2f(U.px,1/cv.width,1/cv.height);
+        gl.uniform1f(U.dehaze,cur.dehaze);gl.uniform1f(U.bright,cur.bright);gl.uniform1f(U.contrast,cur.contrast);
+        gl.uniform1f(U.sat,cur.sat);gl.uniform1f(U.gamma,cur.gamma);gl.uniform1f(U.detail,cur.detail);
+        gl.uniform1f(U.gray,cur.gray||0);gl.uniform1f(U.split,compare?.5:0);
+        gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+      }catch(e){}
+    }
+    frames++;
+    if(now-last>1000){fpsEl.textContent=(src===vid?Math.round(frames*1000/(now-last)):"Photo")+(src===vid?" fps":"");frames=0;last=now}
+  }
+})();
+</script>
+</body>
+</html>
